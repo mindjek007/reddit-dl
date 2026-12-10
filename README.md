@@ -146,6 +146,8 @@ reddit-dl --config config.json "https://www.reddit.com/user/SomeUser/"
 
 Files will be saved to `downloads/` with organized subfolders and detailed logs in `downloads/logs.txt`.
 
+Use `--post-folders` when you want every submission's media and metadata grouped into its own folder (see [Output Structure](#output-structure)).
+
 
 ## Configuration
 
@@ -255,6 +257,7 @@ Supported URL formats:
 | Option | Description |
 |--------|-------------|
 | `--save-json` | Save per-post metadata JSON files (disabled by default for faster downloads) |
+| `--post-folders` | Create a separate folder for every submission (named by its Reddit post ID) inside the user/subreddit folder; the submission's media and metadata JSON are saved inside it |
 | `--save-meta-only` | Only save per-post metadata JSON files; do not download media files |
 | `--comments` | Fetch comments in addition to submissions (disabled by default). Without this flag only submissions are fetched (uses /submitted/ URLs) |
 
@@ -300,6 +303,14 @@ Download a specific post:
 reddit-dl --config config.json "https://www.reddit.com/r/pics/comments/abc123/..."
 # Or using the --postid flag:
 reddit-dl --config config.json --postid abc123
+```
+
+Keep each submission's media and metadata together in its own folder:
+```bash
+reddit-dl --config config.json --post-folders --user SomeUser
+# Works for subreddits and single posts too:
+reddit-dl --config config.json --post-folders --subreddit earthporn
+reddit-dl --config config.json --post-folders --postid abc123
 ```
 
 ### Advanced Usage
@@ -400,7 +411,7 @@ reddit-dl --config config.json \
 ```
 ### Output Structure
 
-Downloaded files are organized as follows:
+By default, downloaded files are organized as follows:
 ```
 downloads/
 ├── .md5_index.sqlite        # MD5 deduplication database
@@ -414,6 +425,33 @@ downloads/
     ├── POST_ID.json
     └── ...
 ```
+
+With `--post-folders`, each Reddit submission gets its own folder named after its
+Reddit post ID. All media for that submission and its metadata JSON are written
+inside that folder, while the existing user/subreddit parent folders are kept:
+```
+downloads/
+├── .md5_index.sqlite        # MD5 deduplication database
+├── logs.txt                 # Comprehensive download logs
+├── u_Risheerishh/           # User parent folder (unchanged)
+│   ├── abc123/              # Folder for one submission (its Reddit post ID)
+│   │   ├── abc123.jpg       # Media belonging to that submission
+│   │   └── abc123.json      # Metadata for that submission
+│   └── xyz789/
+│       ├── xyz789.mp4
+│       └── xyz789.json
+└── r_SUBREDDIT/             # Subreddit parent folder (unchanged)
+    └── POST_ID/
+        ├── POST_ID.jpg
+        └── POST_ID.json
+```
+
+Notes for `--post-folders`:
+
+- The metadata JSON is written automatically; you do not need to also pass `--save-json`.
+- Galleries keep all their images in the submission folder (`POST_ID.jpg`, `POST_ID_1.jpg`, ...).
+- Videos keep their `.mp4` in the submission folder.
+- MD5 deduplication still applies across the whole output directory: duplicate media is deleted even when it appears in another submission's folder.
 
 ## How MD5 Deduplication Works
 
@@ -602,6 +640,12 @@ pip install -e .
 - Verify OAuth authentication works
 - Check deduplication functionality
 - Test edge cases and error conditions
+
+Run the automated test suite (no network access or Reddit credentials required):
+
+```bash
+python -m pytest tests -q
+```
 
 ### Pull Request Process
 

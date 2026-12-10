@@ -4,6 +4,8 @@
 - reads config JSON with oauth keys (see config.example.json)
 - handles user pages, subreddits and permalink (comment/post) URLs
 - collects media URLs (images, preview, direct links) and optionally downloads them
+- optionally groups every submission's media and metadata into a per-post folder
+  (``--post-folders``)
 """
 
 from __future__ import annotations
@@ -588,6 +590,19 @@ def get_source_name(url: str) -> str:
         return "src_unknown"
 
 
+def get_post_folder(source_dir: str, post_id: Optional[str], post_folders: bool = False) -> str:
+    """Return the folder that should receive a submission's files.
+
+    By default this is the source folder itself (e.g. ``downloads/u_SomeUser``),
+    preserving the historical flat layout. When ``post_folders`` is enabled each
+    submission gets its own subfolder named after its Reddit post ID, e.g.
+    ``downloads/u_SomeUser/abc123``.
+    """
+    if post_folders and post_id:
+        return os.path.join(source_dir, _sanitize_filename(str(post_id)))
+    return source_dir
+
+
 def extract_posts(json_data: Dict) -> Iterable[Dict]:
     """Return an iterable of post (child) dicts from a listing or permalink JSON.
 
@@ -1023,6 +1038,7 @@ def main(argv=None):
     p.add_argument("--debug", action="store_true", help="Enable debug logging")
     p.add_argument("--prefer-mp4", action="store_true", help="Prefer MP4 variants (e.g. add ?format=mp4) when available; fall back to original URL if not")
     p.add_argument("--save-json", dest="save_json", action="store_true", help="Save per-post metadata JSON files (disabled by default for faster downloads)")
+    p.add_argument("--post-folders", dest="post_folders", action="store_true", help="Create a separate folder for each submission (named by its Reddit post ID) inside the source folder; the submission's media and metadata JSON are saved in that folder (disabled by default)")
     p.add_argument("--save-meta-only", dest="save_meta_only", action="store_true", help="Only save per-post metadata JSON files; do not download media files.")
     p.add_argument("--comments", dest="comments", action="store_true", help="Fetch comments in addition to submissions (default: off). Use to fetch comment threads; without this flag only submissions are fetched.")
     p.add_argument("--save-bio", dest="save_bio", action="store_true", help="Fetch user profile bio(s) and save compact JSON into <outdir>/user_bio (for --user)")
@@ -1897,9 +1913,12 @@ def main(argv=None):
             logger.info("After --only-verified filter: %d posts remain for %s", len(posts), url)
 
         # For each post, optionally save post JSON and download its media into the source root
-        # (metadata and media files will be placed directly under `source_dir`).
+        # (metadata and media files will be placed directly under `source_dir`, or under a
+        # per-post subfolder when --post-folders is enabled).
         # Avoid writing per-post JSON for comment nodes (they produce noisy "No media" lines).
         post_urls_map = {}
+        # When enabled, every submission gets its own folder named after its Reddit post ID.
+        post_folders = bool(getattr(args, "post_folders", False))
         for child in posts:
             pdata = child.get("data", {})
             post_id = pdata.get("id") or pdata.get("name") or None
@@ -1928,6 +1947,10 @@ def main(argv=None):
             # collect media for this post
             media_urls = collect_media_from_post(child)
 
+            # Destination folder for this submission: the source folder by default,
+            # or <source_dir>/<post_id> with --post-folders.
+            post_folder = get_post_folder(source_dir, post_id, post_folders)
+
             # Heuristic: only write per-post metadata JSON when the item looks like a submission
             # that could have media. This avoids creating JSON files for comment nodes.
             looks_like_submission = False
@@ -1943,10 +1966,13 @@ def main(argv=None):
                 looks_like_submission = bool(media_urls)
 
             meta_path = None
-            # Save JSON only if --save-json flag is explicitly provided
-            if looks_like_submission and getattr(args, "save_json", False):
-                meta_path = os.path.join(source_dir, f"{_sanitize_filename(post_id)}.json")
+            # Save JSON when --save-json is provided. In --post-folders mode the
+            # submission metadata is always written so each post folder is
+            # self-contained (media + metadata side by side).
+            if looks_like_submission and (getattr(args, "save_json", False) or post_folders):
+                meta_path = os.path.join(post_folder, f"{_sanitize_filename(post_id)}.json")
                 try:
+                    os.makedirs(post_folder, exist_ok=True)
                     with open(meta_path, "w", encoding="utf-8") as fh:
                         json.dump(pdata, fh, ensure_ascii=False, indent=2)
                 except Exception as e:
@@ -1975,10 +2001,13 @@ def main(argv=None):
             # Flatten tasks (prefix each url with its target folder and post_id) and download in parallel
             tasks = []
             for post_id, (urls, meta_path, ctx_label) in post_urls_map.items():
+                # Each submission's media goes into its own folder when
+                # --post-folders is enabled; otherwise into the source folder.
+                post_folder = get_post_folder(source_dir, post_id, post_folders)
                 # create one task per media URL for this post
                 for u in urls:
-                    # folder will be source_dir; include meta_path and context_label for logging
-                    tasks.append((source_dir, post_id, u, meta_path, ctx_label))
+                    # include meta_path and context_label for logging
+                    tasks.append((post_folder, post_id, u, meta_path, ctx_label))
 
             # post_urls_map values are (urls, meta_path)
             # compute total_media by summing the length of each urls list
@@ -2058,14 +2087,17 @@ def main(argv=None):
                                 # Clean up any associated files for previously failed URLs
                                 try:
                                     if post_id and folder:
-                                        # Clean up metadata JSON file
-                                        json_path = os.path.join(folder, f"{_sanitize_filename(post_id)}.json")
-                                        if os.path.exists(json_path):
-                                            os.remove(json_path)
-                                            try:
-                                                logging.getLogger(__name__).debug("Cleaned up metadata: %s", os.path.basename(json_path))
-                                            except Exception:
-                                                pass
+                                        # Clean up metadata JSON file. With --post-folders
+                                        # the JSON is the submission's durable metadata, so
+                                        # it is kept even when some of its media is skipped.
+                                        if not post_folders:
+                                            json_path = os.path.join(folder, f"{_sanitize_filename(post_id)}.json")
+                                            if os.path.exists(json_path):
+                                                os.remove(json_path)
+                                                try:
+                                                    logging.getLogger(__name__).debug("Cleaned up metadata: %s", os.path.basename(json_path))
+                                                except Exception:
+                                                    pass
                                         
                                         # Clean up .failed files (multiple possible extensions)
                                         base_failed_path = os.path.join(folder, _sanitize_filename(post_id))
