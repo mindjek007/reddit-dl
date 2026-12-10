@@ -641,12 +641,6 @@ pip install -e .
 - Check deduplication functionality
 - Test edge cases and error conditions
 
-Run the automated test suite (no network access or Reddit credentials required):
-
-```bash
-python -m pytest tests -q
-```
-
 ### Pull Request Process
 
 1. Create a feature branch from `main`
