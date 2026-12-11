@@ -804,19 +804,28 @@ def process_post_media(url: str, post_folder: str, post_id: str,
     return dest, "downloaded"
 
 
-def _remove_metadata_only_folder(folder: str) -> None:
-    """Delete a post folder that holds nothing but its metadata.json."""
+def _prune_post_folder(folder: str) -> bool:
+    """Delete a post folder that holds no media, returning True when removed.
+
+    A folder is junk when it contains nothing but its ``metadata.json`` and/or
+    failed-download markers (``*.failed``). The failure itself is recorded in
+    the index, which is what ``--retry-failed`` retries from, so leaving an
+    empty post-ID directory (and its marker) behind only clutters the tree.
+    """
     try:
         if not os.path.isdir(folder):
-            return
-        names = set(os.listdir(folder))
-        if names == {"metadata.json"}:
-            os.remove(os.path.join(folder, "metadata.json"))
-            os.rmdir(folder)
-        elif not names:
-            os.rmdir(folder)
+            return False
+        names = os.listdir(folder)
+        # Inspect everything first: a media file anywhere means "keep", and
+        # nothing may be deleted before that is known.
+        if any(name != "metadata.json" and not name.endswith(".failed") for name in names):
+            return False
+        for name in names:
+            os.remove(os.path.join(folder, name))
+        os.rmdir(folder)
+        return True
     except Exception:
-        pass
+        return False
 
 
 def _enforce_single_copy(idx: Optional["Md5Index"], ordered_post_ids) -> None:
@@ -1323,12 +1332,16 @@ def main(argv=None):
     p.add_argument("--post-folders", dest="post_folders", action="store_true", help="Create a separate folder for each submission (named by its Reddit post ID) inside the source folder; the submission's media and metadata JSON are saved in that folder (disabled by default)")
     p.add_argument("--save-meta-only", dest="save_meta_only", action="store_true", help="Only save per-post metadata JSON files; do not download media files.")
     p.add_argument("--comments", dest="comments", action="store_true", help="Fetch comments in addition to submissions (default: off). Use to fetch comment threads; without this flag only submissions are fetched.")
-    p.add_argument("--save-bio", dest="save_bio", action="store_true", help="Fetch user profile bio(s) and save compact JSON into <outdir>/user_bio (for --user)")
+    p.add_argument("--save-bio", dest="save_bio", action="store_true", help="Fetch user profile bio(s) and save one compact JSON per user into <outdir>/user_bio (for --user, or authors harvested from --subreddit)")
+    p.add_argument("--bio-only", dest="bio_only", action="store_true", help="Save the profile bios and stop there: no media is crawled or downloaded (implies --save-bio)")
     p.add_argument("--only-verified", dest="only_verified", action="store_true", help="When specified with --user, only process users whose profile has `verified: true`")
     p.add_argument("--output", "-o", dest="output_dir", help="Output directory for downloads (overrides config file setting)")
     # populate module-level args so other functions can reference parsed flags
     global args
     args = p.parse_args(argv)
+    # --bio-only is meaningless without --save-bio, so let it imply the flag.
+    if getattr(args, "bio_only", False):
+        args.save_bio = True
     cfg = load_config(args.config)
     # If user didn't provide a --config and no env credentials are present,
     # create a sample config in the user's home directory and instruct them
@@ -1424,6 +1437,14 @@ def main(argv=None):
                     msg = fmt.format(*args)
                 except Exception:
                     msg = fmt
+            # Console code pages (cp1252 on Windows) cannot encode the emoji and
+            # check marks used in these messages; without this the print raises
+            # and the line degrades to its raw format string.
+            try:
+                enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+                msg = msg.encode(enc, "replace").decode(enc)
+            except Exception:
+                pass
             print(f"{ts} {lvl}: {msg}")
         except Exception:
             try:
@@ -1661,6 +1682,12 @@ def main(argv=None):
                 try:
                     with open(outpath, "w", encoding="utf-8") as fh:
                         json.dump(j, fh, ensure_ascii=False, indent=2)
+                    # A previous run's failure marker is stale once the bio is saved.
+                    try:
+                        if os.path.exists(failed_path):
+                            os.remove(failed_path)
+                    except Exception:
+                        pass
                     # Determine verification status for combined log
                     verified_status = "✗"
                     try:
@@ -1742,6 +1769,19 @@ def main(argv=None):
                     pass
 
         # continue to downloads after saving bios
+
+        if getattr(args, "bio_only", False):
+            # --bio-only: the bios are the whole job, so stop here instead of
+            # crawling and downloading every submission of every listed user.
+            try:
+                if idx:
+                    idx.checkpoint()
+                    idx.close()
+            except Exception:
+                pass
+            logging.getLogger(__name__).info("Bio-only run finished; skipping media downloads.")
+            _early_console_log("INFO", "Bio-only run finished; skipping media downloads.")
+            return
 
     # If --only-verified was requested, and users were provided, pre-filter the user list
     # by querying the helper script for their profile and checking the `verified` field.
@@ -1974,6 +2014,72 @@ def main(argv=None):
                                         idx.add_md5(md5)
                         except Exception:
                             pass
+
+        # Failed POST folders are pruned (no marker survives on disk), so the
+        # index is the second source of truth for --retry-failed: retry every
+        # (post, url) still marked failed that the marker scan did not cover.
+        if idx:
+            try:
+                db_failed = idx.get_failed_media()
+            except Exception:
+                db_failed = []
+            for row in db_failed:
+                url = (row.get("url") or "").strip()
+                if not url:
+                    continue
+                try:
+                    if not idx.is_url_failed(normalize_media_url(url)):
+                        continue  # recovered by the marker pass above
+                except Exception:
+                    pass
+                recorded = row.get("path") or ""
+                if recorded.endswith(".failed"):
+                    recorded = recorded[:-7]
+                if recorded:
+                    target = recorded
+                else:
+                    target = os.path.join(outdir, os.path.basename(url))
+                try:
+                    from urllib.parse import urlparse
+
+                    hostname = (urlparse(url).hostname or "") if url else ""
+                    parts = hostname.split('.') if hostname else []
+                    host = '.'.join(parts[-2:]) if len(parts) >= 2 else (hostname or 'unknown')
+                except Exception:
+                    host = 'unknown'
+                logging.getLogger(__name__).info("Retrying: %s | %s", host, os.path.basename(target))
+                try:
+                    logging.getLogger('reddit_file').info(f"Retrying : {url} -> {target}")
+                except Exception:
+                    pass
+                dest = download_url(url, outdir, token=token, user_agent=user_agent, target_path=target)
+                if dest.endswith('.failed'):
+                    logging.getLogger(__name__).warning("Still failed: %s | %s", host, os.path.basename(dest))
+                    try:
+                        logging.getLogger('reddit_file').warning(f"Still failed: {url} -> {dest}")
+                    except Exception:
+                        pass
+                    continue
+                logging.getLogger(__name__).info("Recovered: %s | %s", host, os.path.basename(dest))
+                try:
+                    logging.getLogger('reddit_file').info(f"Recovered: {url} -> {dest}")
+                except Exception:
+                    pass
+                stats["recovered"] += 1
+                try:
+                    norm_u = normalize_media_url(url)
+                    idx.remove_failed_url(norm_u)
+                    md5 = compute_md5(dest)
+                    parent = os.path.dirname(target)
+                    pid = row.get("post_id") or (os.path.basename(parent) if os.path.isdir(parent) else None)
+                    if pid:
+                        idx.record_media(pid, norm_u, md5, os.path.abspath(dest), "ok")
+                    if md5:
+                        idx.add_md5(md5)
+                    # A retried submission's metadata is rewritten by the normal
+                    # crawl pass below, which now sees the recovered media.
+                except Exception:
+                    pass
 
     # concurrency/rate can be set in config or via env vars
     # Friendly config keys supported: parallel_downloads (alias for concurrency)
@@ -2331,6 +2437,21 @@ def main(argv=None):
                         # races between concurrent downloads of one submission).
                         reserved: Set[str] = set()
                         for u in urls:
+                            # A URL already known to have failed is not attempted
+                            # again: it would only recreate the marker and the
+                            # post folder. --retry-failed (or --force) opts out.
+                            if idx and not getattr(args, "force", False) \
+                                    and not getattr(args, "retry_failed", False):
+                                try:
+                                    if idx.is_url_failed(normalize_media_url(u)):
+                                        stats["media_skipped"] += 1
+                                        logging.getLogger(__name__).info(
+                                            "💀 Skipped [%s] [%s] %s (previously failed)",
+                                            pid, ctx or "Unknown", os.path.basename(u),
+                                        )
+                                        continue
+                                except Exception:
+                                    pass
                             target = _reserve_media_path(
                                 folder,
                                 os.path.basename(planned_media_path(u, folder, pid)),
@@ -2453,15 +2574,16 @@ def main(argv=None):
                     except Exception:
                         pass
 
-                    # Metadata is written only for posts that hold media (or a
-                    # .failed marker). Duplicate-only posts keep no folder at all.
+                    # Metadata is written only for posts that hold media. Posts
+                    # whose media all failed keep nothing: the failure lives in
+                    # the index, so no post folder is left behind for them.
                     for pid, (urls, pdata, _ctx, looks) in post_folders_map.items():
                         folder = get_post_folder(source_dir, pid, True)
                         try:
                             has_local = False
                             if os.path.isdir(folder):
                                 has_local = any(
-                                    name != "metadata.json" and os.path.isfile(os.path.join(folder, name))
+                                    name != "metadata.json" and not name.endswith(".failed")
                                     for name in os.listdir(folder)
                                 )
                         except Exception:
@@ -2471,8 +2593,18 @@ def main(argv=None):
                                 save_post_metadata(folder, pdata)
                         else:
                             # Prune folders left without media (duplicate posts,
-                            # or leftovers from earlier runs).
-                            _remove_metadata_only_folder(folder)
+                            # failed downloads, or leftovers from earlier runs).
+                            _prune_post_folder(folder)
+
+                    # Sweep folders from submissions that this run no longer
+                    # lists: anything without media in it is residue.
+                    try:
+                        for name in os.listdir(source_dir):
+                            candidate = os.path.join(source_dir, name)
+                            if os.path.isdir(candidate):
+                                _prune_post_folder(candidate)
+                    except Exception:
+                        pass
 
             # remember media URLs for the run summary
             for pid, (urls, _d, _c, _l) in post_folders_map.items():

@@ -340,6 +340,46 @@ class Md5Index:
         except Exception:
             pass
 
+    def get_failed_media(self) -> list:
+        """Return failed (post, url) rows with the path the marker used to have.
+
+        ``--post-folders`` prunes post folders that hold nothing but failed
+        markers, so the database is the durable record of what still has to be
+        retried. Each row is ``{"post_id", "url", "path"}``; ``path`` points at
+        the ``.failed`` marker that was removed, so callers can strip the
+        suffix to recover the intended destination.
+        """
+        try:
+            with self._lock:
+                cur = self._conn.execute(
+                    "SELECT post_id, url, path FROM media WHERE status = 'failed'"
+                )
+                return [
+                    {"post_id": row[0], "url": row[1], "path": row[2]}
+                    for row in cur.fetchall()
+                ]
+        except Exception:
+            return []
+
+    def clear_failed_urls(self) -> int:
+        """Forget every recorded failure and return how many URLs were cleared.
+
+        Failures live in two places: ``failed_urls`` (the "do not retry" gate)
+        and ``media`` rows with ``status='failed'`` (the retry queue used by
+        ``--retry-failed``). Clearing only one of them would leave the download
+        permanently skipped or permanently re-queued, so both go.
+        """
+        try:
+            with self._lock:
+                cur = self._conn.execute("SELECT COUNT(*) FROM failed_urls")
+                count = cur.fetchone()[0] or 0
+                self._conn.execute("DELETE FROM failed_urls")
+                self._conn.execute("DELETE FROM media WHERE status = 'failed'")
+                self._conn.commit()
+                return count
+        except Exception:
+            return 0
+
     def get_failed_urls_count(self) -> int:
         """Get count of failed URLs."""
         try:

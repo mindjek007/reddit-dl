@@ -113,11 +113,18 @@ def fetch_user_profile(username: str, token: str, user_agent: Optional[str] = No
     data = j.get("data", {})
     avatar_raw = data.get("icon_img") or data.get("subreddit", {}).get("icon_img")
     banner_raw = data.get("subreddit", {}).get("banner_img") or data.get("subreddit", {}).get("banner_background_image")
+    # Reddit returns the profile description HTML-escaped ("Geeth &amp; Krish"),
+    # so decode it here rather than making every caller do it.
+    bio_raw = (
+        data.get("subreddit", {}).get("public_description")
+        or data.get("subreddit", {}).get("description")
+        or ""
+    )
 
     out = {
         "display_name": data.get("name"),
         "nsfw": bool(data.get("subreddit", {}).get("over_18")),
-        "bio": data.get("subreddit", {}).get("public_description") or data.get("subreddit", {}).get("description"),
+        "bio": _html.unescape(bio_raw),
         "verified": data.get("verified"),
         "has_verified_email": data.get("has_verified_email"),
         "social_links": [],

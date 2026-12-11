@@ -27,6 +27,7 @@
 - **Gallery Support** - Automatic expansion and host-specific URL normalization
 - **Flexible Output** - Organized downloads with customizable directory structure
 - **Comprehensive Logging** - Detailed audit trails for all download activities
+- **Profile Bios** - Save user profile bios, verification, karma and links to `user_bio/` with `--save-bio` (and `--bio-only` to skip the downloads)
 - **High Performance** - Parallel, rate-limited downloads for maximum speed
 
 ## Installation
@@ -265,7 +266,8 @@ Supported URL formats:
 
 | Option | Description |
 |--------|-------------|
-| `--save-bio` | Fetch user profile bio(s) and save compact JSON into `<outdir>/user_bio` (for --user) |
+| `--save-bio` | Fetch user profile bio(s) and save one compact JSON per user into `<outdir>/user_bio/<username>.json` (for --user, or authors harvested from --subreddit) |
+| `--bio-only` | Save the bios and stop there, without crawling or downloading any media (implies `--save-bio`) |
 | `--only-verified` | When specified with --user or --subreddit, only process users/posts whose profile has `verified: true` |
 
 ## Examples
@@ -361,6 +363,58 @@ Retry failed downloads from previous sessions:
 reddit-dl --config config.json --retry-failed
 ```
 
+### Fetching user profile bios
+
+Save the profile description ("bio") of one or more users without downloading any media:
+```bash
+# One user
+reddit-dl --config config.json --user SomeUser --save-bio --bio-only
+
+# Several users (comma-separated or repeated flags)
+reddit-dl --config config.json \
+  --user User1,User2,User3 --save-bio --bio-only
+
+# Every author who posted in a subreddit
+reddit-dl --config config.json \
+  --subreddit SomeSub --max-posts 100 --save-bio --bio-only
+```
+
+Each user gets `<outdir>/user_bio/<username>.json`:
+```json
+{
+  "display_name": "SomeUser",
+  "nsfw": true,
+  "bio": "Description text exactly as shown on the profile",
+  "verified": true,
+  "has_verified_email": true,
+  "social_links": [{"url": "https://example.com", "text": "Website", "domain": "example.com"}],
+  "social_domains": ["example.com"],
+  "karma": 179172,
+  "post_karma": 12000,
+  "comment_karma": 167172,
+  "avatar_url": "https://...",
+  "banner_url": null,
+  "reddit_age": null,
+  "active_in_count": null
+}
+```
+
+Notes:
+
+- `--bio-only` stops after the bios are written ([extractor.py](reddit_dl/extractor.py)); without it,
+  `--save-bio` continues into the normal crawl and downloads the users' media as well.
+- Bios come from `data.subreddit.public_description` (falling back to `description`) on
+  `oauth.reddit.com/user/<name>/about`, so OAuth credentials are required. HTML entities are
+  decoded, so `&amp;` is saved as `&`.
+- Users who never set a description have `"bio": ""` — that is a real answer, not a fetch error.
+- Existing files are skipped (`Bio exists: <user>`), so re-running is cheap. Re-run with the
+  file deleted to refresh one bio.
+- A failed fetch writes `<username>.json.failed` next to where the JSON would go and is retried
+  on the next `--save-bio` run.
+- `social_links` is empty more often than not: Reddit's profile page is JS-rendered, so the
+  HTML scrape finds no "Social Links" block. Handles such as Telegram are often inside the
+  bio text itself.
+
 Download with custom sort order and pagination:
 ```bash
 # Download top posts with custom page size
@@ -416,6 +470,8 @@ By default, downloaded files are organized as follows:
 downloads/
 ├── .md5_index.sqlite        # MD5 deduplication database
 ├── logs.txt                 # Comprehensive download logs
+├── user_bio/                # Profile bios (--save-bio)
+│   └── USERNAME.json
 ├── u_USERNAME/              # User downloads
 │   ├── POST_ID.jpg         # Media files
 │   ├── POST_ID.json        # Metadata
@@ -456,7 +512,7 @@ Notes for `--post-folders`:
 - Duplicate media URLs inside one submission are downloaded once, and identical content within a submission is kept as a single file.
 - The same image/video posted in several submissions is stored only once, under the first (original) submission that had it. Later submissions are skipped entirely and get no folder, so no media-less post folders are left behind.
 - The SQLite index records the post ID, media URL, MD5, local path and download status (`ok`, `shared` or `failed`), so re-runs skip media already stored, reuse the original copy instead of downloading again when the URL/hash is known, and retry failed downloads. Leftover metadata-only folders from earlier versions are pruned on the next run.
-- Failed downloads leave a `.failed` marker in the submission folder (and are retried on the next run or via `--retry-failed`); no empty directories are left behind.
+- A failed download is recorded in the index only: no `.failed` marker and no submission folder are left behind, and the URL is not attempted again on later runs (`--force` or `--retry-failed` opts out). `--retry-failed` recovers from the index into the submission's folder.
 
 ## How MD5 Deduplication Works
 
