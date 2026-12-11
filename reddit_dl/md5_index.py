@@ -1,13 +1,20 @@
-"""Simplified MD5-only index for reddit-dl deduplication.
+"""SQLite-backed deduplication index for reddit-dl.
 
-Tracks only MD5 hashes of downloaded content to prevent duplicate downloads.
-No paths, no complex logic - just MD5 hash tracking.
+Two layers are tracked:
+
+- ``md5_hashes`` / ``failed_urls``: the original global tables used by the
+  default (flat) output mode.
+- ``media``: a per-post media mapping used by ``--post-folders``. It records
+  which URL belongs to which Reddit post, the content MD5, where the per-post
+  copy lives, and whether the last download attempt succeeded. The same content
+  may be stored once per post (each post folder keeps its own copy).
 """
 from __future__ import annotations
 
 import os
 import sqlite3
 import threading
+import time
 from typing import Optional
 
 
@@ -47,6 +54,24 @@ class Md5Index:
                 )
                 """
             )
+            # Per-post media mapping used by --post-folders: which media belongs
+            # to which Reddit submission, its content hash, the local per-post
+            # copy, and the download status.
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS media (
+                    post_id TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    md5 TEXT,
+                    path TEXT,
+                    status TEXT NOT NULL DEFAULT 'ok',
+                    updated_at REAL,
+                    PRIMARY KEY (post_id, url)
+                )
+                """
+            )
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_media_md5 ON media(md5)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_media_url ON media(url)")
             self._conn.commit()
 
     def has_md5(self, md5: str) -> bool:
@@ -142,6 +167,137 @@ class Md5Index:
         except Exception:
             pass
 
+    # ------------------------------------------------------------------
+    # Per-post media mapping (used by --post-folders)
+    # ------------------------------------------------------------------
+
+    def record_media(self, post_id: str, url: str, md5: Optional[str],
+                     path: Optional[str], status: str = "ok") -> None:
+        """Record that ``url`` is media of ``post_id`` and where its copy lives."""
+        try:
+            with self._lock:
+                self._conn.execute(
+                    """
+                    INSERT INTO media (post_id, url, md5, path, status, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(post_id, url) DO UPDATE SET
+                        md5 = excluded.md5,
+                        path = excluded.path,
+                        status = excluded.status,
+                        updated_at = excluded.updated_at
+                    """,
+                    (str(post_id), url, md5, path, status, time.time()),
+                )
+                self._conn.commit()
+        except Exception:
+            pass
+
+    def get_media(self, post_id: str, url: str) -> Optional[dict]:
+        """Return the stored row for (post, url), if any."""
+        try:
+            with self._lock:
+                row = self._conn.execute(
+                    "SELECT post_id, url, md5, path, status FROM media "
+                    "WHERE post_id = ? AND url = ?",
+                    (str(post_id), url),
+                ).fetchone()
+                if row:
+                    return {
+                        "post_id": row[0],
+                        "url": row[1],
+                        "md5": row[2],
+                        "path": row[3],
+                        "status": row[4],
+                    }
+        except Exception:
+            pass
+        return None
+
+    def find_media_by_url(self, url: str) -> Optional[dict]:
+        """Return an existing successful local copy of ``url`` from any post."""
+        try:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT post_id, url, md5, path, status FROM media "
+                    "WHERE url = ? AND status = 'ok' AND md5 IS NOT NULL AND path IS NOT NULL "
+                    "ORDER BY updated_at DESC",
+                    (url,),
+                ).fetchall()
+        except Exception:
+            return None
+        for row in rows:
+            path = row[3]
+            if path and os.path.isfile(path):
+                return {
+                    "post_id": row[0],
+                    "url": row[1],
+                    "md5": row[2],
+                    "path": path,
+                    "status": row[4],
+                }
+        return None
+
+    def find_media_by_md5(self, md5: str, post_id: Optional[str] = None,
+                          exclude_path: Optional[str] = None) -> Optional[dict]:
+        """Return a local copy with this MD5 (optionally scoped to one post).
+
+        ``exclude_path`` lets callers ignore the file they just downloaded.
+        """
+        if not md5:
+            return None
+        try:
+            with self._lock:
+                if post_id is None:
+                    rows = self._conn.execute(
+                        "SELECT post_id, url, md5, path, status FROM media "
+                        "WHERE md5 = ? AND status = 'ok' AND path IS NOT NULL "
+                        "ORDER BY updated_at DESC",
+                        (md5,),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        "SELECT post_id, url, md5, path, status FROM media "
+                        "WHERE md5 = ? AND post_id = ? AND status = 'ok' AND path IS NOT NULL "
+                        "ORDER BY updated_at DESC",
+                        (md5, str(post_id)),
+                    ).fetchall()
+        except Exception:
+            return None
+        excluded = os.path.abspath(exclude_path) if exclude_path else None
+        for row in rows:
+            path = row[3]
+            if not path:
+                continue
+            if excluded and os.path.abspath(path) == excluded:
+                continue
+            if os.path.isfile(path):
+                return {
+                    "post_id": row[0],
+                    "url": row[1],
+                    "md5": row[2],
+                    "path": path,
+                    "status": row[4],
+                }
+        return None
+
+    def mark_media_failed(self, post_id: str, url: str, path: Optional[str] = None) -> None:
+        """Mark a (post, url) pair as failed, keeping any previous MD5 mapping."""
+        try:
+            with self._lock:
+                self._conn.execute(
+                    """
+                    INSERT INTO media (post_id, url, md5, path, status, updated_at)
+                    VALUES (?, ?, NULL, ?, 'failed', ?)
+                    ON CONFLICT(post_id, url) DO UPDATE SET
+                        status = 'failed',
+                        updated_at = excluded.updated_at
+                    """,
+                    (str(post_id), url, path, time.time()),
+                )
+                self._conn.commit()
+        except Exception:
+            pass
+
     def get_failed_urls_count(self) -> int:
         """Get count of failed URLs."""
         try:
@@ -178,13 +334,17 @@ class Md5Index:
                 
                 cur = self._conn.execute("SELECT COUNT(*) FROM failed_urls")
                 failed_count = cur.fetchone()[0]
+
+                cur = self._conn.execute("SELECT COUNT(*) FROM media")
+                media_count = cur.fetchone()[0]
                 
                 return {
                     'total_md5s': md5_count,
-                    'failed_urls': failed_count
+                    'failed_urls': failed_count,
+                    'media_rows': media_count,
                 }
         except Exception:
-            return {'total_md5s': 0, 'failed_urls': 0}
+            return {'total_md5s': 0, 'failed_urls': 0, 'media_rows': 0}
 
     def clear_all(self) -> None:
         """Clear all data from the index."""
@@ -192,6 +352,7 @@ class Md5Index:
             with self._lock:
                 self._conn.execute("DELETE FROM md5_hashes")
                 self._conn.execute("DELETE FROM failed_urls")
+                self._conn.execute("DELETE FROM media")
                 self._conn.commit()
         except Exception:
             pass

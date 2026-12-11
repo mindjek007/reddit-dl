@@ -436,22 +436,27 @@ downloads/
 ├── u_Risheerishh/           # User parent folder (unchanged)
 │   ├── abc123/              # Folder for one submission (its Reddit post ID)
 │   │   ├── abc123.jpg       # Media belonging to that submission
-│   │   └── abc123.json      # Metadata for that submission
+│   │   ├── abc123_1.jpg     # Additional media (e.g. gallery items)
+│   │   └── metadata.json    # Metadata for that submission
 │   └── xyz789/
 │       ├── xyz789.mp4
-│       └── xyz789.json
+│       └── metadata.json
 └── r_SUBREDDIT/             # Subreddit parent folder (unchanged)
     └── POST_ID/
         ├── POST_ID.jpg
-        └── POST_ID.json
+        └── metadata.json
 ```
 
 Notes for `--post-folders`:
 
-- The metadata JSON is written automatically; you do not need to also pass `--save-json`.
+- A folder is created only when a submission actually has media to save; text/media-less posts leave no empty folders behind.
+- `metadata.json` is written automatically into the same folder; you do not need to also pass `--save-json`.
 - Galleries keep all their images in the submission folder (`POST_ID.jpg`, `POST_ID_1.jpg`, ...).
 - Videos keep their `.mp4` in the submission folder.
-- MD5 deduplication still applies across the whole output directory: duplicate media is deleted even when it appears in another submission's folder.
+- Duplicate media URLs inside one submission are downloaded once, and identical content within a submission is kept as a single file.
+- The same image/video posted in several submissions is stored once per submission folder: the first copy is downloaded, later ones are copied locally instead of being downloaded again.
+- The SQLite index records the post ID, media URL, MD5, local path and download status, so re-runs skip media already present in the correct folder and retry failed downloads.
+- Failed downloads leave a `.failed` marker in the submission folder (and are retried on the next run or via `--retry-failed`); no empty directories are left behind.
 
 ## How MD5 Deduplication Works
 

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 import argparse
+import contextlib
 import json
 import logging
 import os
@@ -601,6 +602,240 @@ def get_post_folder(source_dir: str, post_id: Optional[str], post_folders: bool 
     if post_folders and post_id:
         return os.path.join(source_dir, _sanitize_filename(str(post_id)))
     return source_dir
+
+
+def is_downloadable_media_url(url: str) -> bool:
+    """Return True when ``url`` is a media URL rather than a Reddit page link.
+
+    Used by ``--post-folders`` so self/text posts and gallery permalinks do not
+    create a folder or trigger a doomed HTML download. Reddit's media CDNs
+    (``i.redd.it``, ``v.redd.it``, ``preview.redd.it``, ...) always pass.
+    """
+    try:
+        from urllib.parse import urlparse
+
+        p = urlparse((url or "").replace("&amp;", "&"))
+        host = (p.netloc or "").lower()
+        path = (p.path or "").lower()
+        if host == "redd.it" or host.endswith(".redd.it"):
+            return True
+        if host == "reddit.com" or host.endswith(".reddit.com"):
+            if "/comments/" in path or "/gallery" in path:
+                return False
+            # www.reddit.com/media and similar wrapper pages are not direct media
+            return False
+        return True
+    except Exception:
+        return True
+
+
+def planned_media_path(url: str, folder: str, post_id: str) -> str:
+    """Best-effort final path for ``url`` inside ``folder`` before downloading.
+
+    Mirrors ``download_url``'s filename logic: take the extension from the URL
+    path, or use ``.mp4`` for ``?format=mp4`` variants. The returned name always
+    uses the Reddit post ID so a submission's files are easy to identify.
+    """
+    ext = ""
+    try:
+        from urllib.parse import urlparse, unquote, parse_qs
+
+        p = urlparse((url or "").replace("&amp;", "&"))
+        if p.path:
+            ext = os.path.splitext(unquote(os.path.basename(p.path)))[1] or ""
+        if not ext:
+            try:
+                q = parse_qs(p.query or "")
+                fmt = (q.get("format") or q.get("fmt") or [""])[0]
+                if isinstance(fmt, str) and fmt.lower() == "mp4":
+                    ext = ".mp4"
+            except Exception:
+                pass
+        if ext and not re.fullmatch(r"\.[A-Za-z0-9]{1,8}", ext):
+            ext = ""
+    except Exception:
+        ext = ""
+    return os.path.join(folder, _sanitize_filename(str(post_id)) + ext)
+
+
+def _unique_media_path(folder: str, filename: str) -> str:
+    """Return a path inside ``folder`` that does not exist yet."""
+    dest = os.path.join(folder, filename)
+    if not os.path.exists(dest):
+        return dest
+    base, ext = os.path.splitext(dest)
+    i = 1
+    while os.path.exists(f"{base}_{i}{ext}"):
+        i += 1
+    return f"{base}_{i}{ext}"
+
+
+def _reserve_media_path(folder: str, filename: str, reserved: Set[str]) -> str:
+    """Like ``_unique_media_path`` but also avoids names reserved in this run."""
+    def taken(path: str) -> bool:
+        return os.path.exists(path) or os.path.abspath(path) in reserved
+
+    dest = os.path.join(folder, filename)
+    if not taken(dest):
+        return dest
+    base, ext = os.path.splitext(dest)
+    i = 1
+    while taken(f"{base}_{i}{ext}"):
+        i += 1
+    return f"{base}_{i}{ext}"
+
+
+def save_post_metadata(post_folder: str, post_data: Dict, filename: str = "metadata.json") -> Optional[str]:
+    """Write a submission's metadata JSON, creating the folder only on success."""
+    try:
+        os.makedirs(post_folder, exist_ok=True)
+        meta_path = os.path.join(post_folder, filename)
+        with open(meta_path, "w", encoding="utf-8") as fh:
+            json.dump(post_data, fh, ensure_ascii=False, indent=2)
+        return meta_path
+    except Exception as e:
+        logging.getLogger(__name__).warning("Failed to write metadata for %s: %s", post_folder, e)
+        return None
+
+
+def process_post_media(url: str, post_folder: str, post_id: str,
+                       idx: Optional["Md5Index"] = None,
+                       token: Optional[str] = None,
+                       user_agent: str = DEFAULT_USER_AGENT,
+                       target_path: Optional[str] = None,
+                       force: bool = False,
+                       dedupe_lock: Optional[threading.Lock] = None) -> Tuple[str, str]:
+    """Download one media URL into its per-post folder, reusing local copies.
+
+    Returns ``(destination_path, outcome)`` where outcome is one of
+    ``downloaded``, ``reused``, ``skipped`` or ``failed``.
+
+    Deduplication rules:
+    - a media URL already stored for this post (with a file on disk) is skipped;
+    - a URL already downloaded for another post is copied locally instead of
+      downloaded again;
+    - identical content inside the same post is reduced to one file;
+    - identical content in *another* post never removes this post's copy.
+    """
+    norm_u = normalize_media_url(url)
+
+    def _reuse_local_copy(source_path: str, dest_path: Optional[str] = None) -> str:
+        """Copy a local media file into this post folder and record the mapping."""
+        os.makedirs(post_folder, exist_ok=True)
+        dest = dest_path or _unique_media_path(
+            post_folder,
+            os.path.basename(planned_media_path(url, post_folder, post_id)),
+        )
+        if os.path.exists(dest):
+            dest = _unique_media_path(os.path.dirname(dest), os.path.basename(dest))
+        shutil.copy2(source_path, dest)
+        md5 = compute_md5(dest)
+        if idx:
+            idx.record_media(post_id, norm_u, md5, os.path.abspath(dest), "ok")
+            idx.remove_failed_url(norm_u)
+            if md5:
+                idx.add_md5(md5)
+        return dest
+
+    if idx and not force:
+        # 1. already present in the correct post folder
+        try:
+            row = idx.get_media(post_id, norm_u)
+        except Exception:
+            row = None
+        if row and row.get("status") == "ok" and row.get("path") and os.path.isfile(row["path"]):
+            return row["path"], "skipped"
+
+        # 1b. we know this URL's content hash but its copy is gone -> reuse any
+        #     local file with the same MD5 (e.g. another post folder).
+        if row and row.get("md5"):
+            try:
+                by_md5 = idx.find_media_by_md5(row["md5"])
+            except Exception:
+                by_md5 = None
+            if by_md5 and by_md5.get("path") and os.path.isfile(by_md5["path"]):
+                try:
+                    return _reuse_local_copy(by_md5["path"], target_path), "reused"
+                except Exception:
+                    pass
+
+        # 2. reuse a local copy of the same URL downloaded for another post
+        try:
+            existing = idx.find_media_by_url(norm_u)
+        except Exception:
+            existing = None
+        if existing and existing.get("path") and os.path.isfile(existing["path"]):
+            try:
+                return _reuse_local_copy(existing["path"], target_path), "reused"
+            except Exception:
+                # fall back to a normal download if the copy fails
+                pass
+
+    # 3. download (download_url creates the folder only when writing content)
+    if target_path:
+        dest = download_url(url, post_folder, token=token, user_agent=user_agent, target_path=target_path)
+    else:
+        dest = download_url(url, post_folder, token=token, user_agent=user_agent, filename=post_id)
+    if dest.endswith(".failed"):
+        if idx:
+            try:
+                idx.mark_media_failed(post_id, norm_u, os.path.abspath(dest))
+                idx.add_failed_url(norm_u)
+            except Exception:
+                pass
+        return dest, "failed"
+
+    md5 = compute_md5(dest)
+    if md5 and idx:
+        # Serialize the content check + record per submission so two identical
+        # gallery items downloaded in parallel cannot both be kept.
+        with (dedupe_lock or contextlib.nullcontext()):
+            # 4. identical content already in THIS post -> keep a single copy
+            try:
+                same_post = idx.find_media_by_md5(md5, post_id=post_id, exclude_path=dest)
+            except Exception:
+                same_post = None
+            if same_post and same_post.get("path"):
+                try:
+                    os.remove(dest)
+                except Exception:
+                    pass
+                try:
+                    idx.record_media(post_id, norm_u, md5, same_post["path"], "ok")
+                    idx.remove_failed_url(norm_u)
+                except Exception:
+                    pass
+                return same_post["path"], "skipped"
+
+            # 5. keep this post's own copy even when the MD5 exists in another post
+            try:
+                idx.record_media(post_id, norm_u, md5, os.path.abspath(dest), "ok")
+                idx.add_md5(md5)
+                idx.remove_failed_url(norm_u)
+            except Exception:
+                pass
+
+    return dest, "downloaded"
+
+
+def _media_host_label(url: str, context_label: Optional[str] = None) -> str:
+    """Short label used in download log lines."""
+    if context_label:
+        return context_label
+    try:
+        from urllib.parse import urlparse
+
+        hostname = (urlparse(url or "").hostname or "").lower()
+        if "redgifs" in hostname:
+            return "Redgifs"
+        if "reddit" in hostname or "redd.it" in hostname:
+            return "Redd.it"
+        parts = hostname.split(".") if hostname else []
+        if len(parts) >= 2:
+            return parts[-2].capitalize()
+        return (hostname or "Unknown").capitalize()
+    except Exception:
+        return "Unknown"
 
 
 def extract_posts(json_data: Dict) -> Iterable[Dict]:
@@ -1677,6 +1912,21 @@ def main(argv=None):
                         os.remove(fpath)
                     except Exception:
                         pass
+                    # Keep the dedup index in sync after a successful retry.
+                    if idx:
+                        try:
+                            norm_u = normalize_media_url(url)
+                            idx.remove_failed_url(norm_u)
+                            if getattr(args, "post_folders", False):
+                                parent = os.path.dirname(target)
+                                if os.path.isfile(os.path.join(parent, "metadata.json")):
+                                    pid = os.path.basename(parent)
+                                    md5 = compute_md5(dest)
+                                    idx.record_media(pid, norm_u, md5, os.path.abspath(dest), "ok")
+                                    if md5:
+                                        idx.add_md5(md5)
+                        except Exception:
+                            pass
 
     # concurrency/rate can be set in config or via env vars
     # Friendly config keys supported: parallel_downloads (alias for concurrency)
@@ -1917,7 +2167,8 @@ def main(argv=None):
         # per-post subfolder when --post-folders is enabled).
         # Avoid writing per-post JSON for comment nodes (they produce noisy "No media" lines).
         post_urls_map = {}
-        # When enabled, every submission gets its own folder named after its Reddit post ID.
+        post_folders_map = {}
+        # When enabled, every submission with actual media gets its own folder.
         post_folders = bool(getattr(args, "post_folders", False))
         for child in posts:
             pdata = child.get("data", {})
@@ -1947,10 +2198,6 @@ def main(argv=None):
             # collect media for this post
             media_urls = collect_media_from_post(child)
 
-            # Destination folder for this submission: the source folder by default,
-            # or <source_dir>/<post_id> with --post-folders.
-            post_folder = get_post_folder(source_dir, post_id, post_folders)
-
             # Heuristic: only write per-post metadata JSON when the item looks like a submission
             # that could have media. This avoids creating JSON files for comment nodes.
             looks_like_submission = False
@@ -1965,39 +2212,217 @@ def main(argv=None):
             except Exception:
                 looks_like_submission = bool(media_urls)
 
+            # compute context label: when crawling a user feed, show subreddit;
+            # when crawling a subreddit feed, show author. Fallback to None.
+            context_label = None
+            try:
+                if source_name.startswith("u_"):
+                    sub = pdata.get("subreddit")
+                    if sub:
+                        context_label = f"r_{sub}"
+                elif source_name.startswith("r_"):
+                    auth = pdata.get("author")
+                    if auth:
+                        context_label = f"u_{auth}"
+            except Exception:
+                context_label = None
+
+            if post_folders:
+                # Per-post mode: only queue submissions that have real media. No
+                # folder or metadata is created here; both are written only when
+                # content actually lands in the folder, so media-less/text posts
+                # never leave empty post-ID directories behind.
+                unique_urls = []
+                seen_urls = set()
+                for u in media_urls:
+                    if not is_downloadable_media_url(u):
+                        continue
+                    norm_u = normalize_media_url(u)
+                    # duplicate media URL inside one submission -> download once
+                    if norm_u in seen_urls:
+                        continue
+                    seen_urls.add(norm_u)
+                    unique_urls.append(u)
+                if unique_urls:
+                    post_folders_map[post_id] = (unique_urls, pdata, context_label, looks_like_submission)
+                continue
+
             meta_path = None
-            # Save JSON when --save-json is provided. In --post-folders mode the
-            # submission metadata is always written so each post folder is
-            # self-contained (media + metadata side by side).
-            if looks_like_submission and (getattr(args, "save_json", False) or post_folders):
-                meta_path = os.path.join(post_folder, f"{_sanitize_filename(post_id)}.json")
+            # Default (flat) layout: save JSON only with --save-json, into source_dir.
+            if looks_like_submission and getattr(args, "save_json", False):
+                meta_path = os.path.join(source_dir, f"{_sanitize_filename(post_id)}.json")
                 try:
-                    os.makedirs(post_folder, exist_ok=True)
                     with open(meta_path, "w", encoding="utf-8") as fh:
                         json.dump(pdata, fh, ensure_ascii=False, indent=2)
                 except Exception as e:
                     logging.getLogger(__name__).warning("Failed to write metadata for %s: %s", post_id, e)
 
             if media_urls:
-                # compute context label: when crawling a user feed, show subreddit;
-                # when crawling a subreddit feed, show author. Fallback to None.
-                context_label = None
-                try:
-                    if source_name.startswith("u_"):
-                        sub = pdata.get("subreddit")
-                        if sub:
-                            context_label = f"r_{sub}"
-                    elif source_name.startswith("r_"):
-                        auth = pdata.get("author")
-                        if auth:
-                            context_label = f"u_{auth}"
-                except Exception:
-                    context_label = None
                 # store mapping post_id -> (urls, meta_path, context_label) so we can delete meta on skip
                 post_urls_map[post_id] = (list(media_urls), meta_path, context_label)
 
         # Download media: either parallel across posts and within posts, or sequential per post
-        if post_urls_map:
+        if post_folders:
+            if post_folders_map:
+                total_media = sum(len(urls) for (urls, _d, _c, _l) in post_folders_map.values())
+                logger = logging.getLogger(__name__)
+                logger.info("Downloading %d media files with concurrency=%s, rate=%s/s (per-post folders)", total_media, concurrency, rate)
+                stats["media_attempted"] += total_media
+
+                if getattr(args, "save_meta_only", False):
+                    # Metadata-only: a folder is created only for submissions with media.
+                    for pid, (urls, pdata, _ctx, looks) in post_folders_map.items():
+                        if looks:
+                            save_post_metadata(get_post_folder(source_dir, pid, True), pdata)
+                        stats["media_skipped"] += len(urls)
+                else:
+                    tasks = []
+                    for pid, (urls, pdata, ctx, _looks) in post_folders_map.items():
+                        folder = get_post_folder(source_dir, pid, True)
+                        # Reserve a unique final destination for every media file
+                        # before any download starts (no duplicate filenames, no
+                        # races between concurrent downloads of one submission).
+                        reserved: Set[str] = set()
+                        for u in urls:
+                            target = _reserve_media_path(
+                                folder,
+                                os.path.basename(planned_media_path(u, folder, pid)),
+                                reserved,
+                            )
+                            reserved.add(os.path.abspath(target))
+                            tasks.append((folder, pid, u, pdata, ctx, target))
+
+                    limiter = TokenBucket(rate=rate)
+                    # Serialize tasks that share a URL so the same media posted to
+                    # several submissions is downloaded once and then copied.
+                    url_locks = {}
+                    url_locks_guard = threading.Lock()
+
+                    def _url_lock(norm_url):
+                        with url_locks_guard:
+                            return url_locks.setdefault(norm_url, threading.Lock())
+
+                    # Per-submission lock used to settle content duplicates.
+                    post_locks = {}
+                    post_locks_guard = threading.Lock()
+
+                    def _post_lock(pid):
+                        with post_locks_guard:
+                            return post_locks.setdefault(pid, threading.Lock())
+
+                    def worker_post_folders(item):
+                        folder, pid, u, _pdata, _ctx, target = item
+                        norm_u = normalize_media_url(u)
+                        limiter.wait_for_token()
+                        with _url_lock(norm_u):
+                            return process_post_media(
+                                u, folder, pid, idx=idx, token=token,
+                                user_agent=user_agent, target_path=target,
+                                force=bool(getattr(args, "force", False)),
+                                dedupe_lock=_post_lock(pid),
+                            )
+
+                    with ThreadPoolExecutor(max_workers=max(1, concurrency)) as ex:
+                        futures = {ex.submit(worker_post_folders, item): item for item in tasks}
+                        for fut in as_completed(futures):
+                            folder, pid, u, _pdata, ctx, _target = futures[fut]
+                            try:
+                                dest, outcome = fut.result()
+                            except Exception as e:
+                                norm_u = normalize_media_url(u)
+                                dest = os.path.join(folder, _sanitize_filename(u) + ".failed")
+                                outcome = "failed"
+                                try:
+                                    os.makedirs(folder, exist_ok=True)
+                                    with open(dest, "w", encoding="utf-8") as fh:
+                                        fh.write(f"{u}\n{str(e)}\n")
+                                except Exception:
+                                    pass
+                                if idx:
+                                    try:
+                                        idx.mark_media_failed(pid, norm_u, os.path.abspath(dest))
+                                        idx.add_failed_url(norm_u)
+                                    except Exception:
+                                        pass
+
+                            host_label = _media_host_label(u, ctx)
+                            md5_val = None
+                            try:
+                                if os.path.isfile(dest):
+                                    md5_val = compute_md5(dest)
+                            except Exception:
+                                md5_val = None
+
+                            if outcome == "skipped":
+                                logging.getLogger(__name__).info("🛑 Skipped [%s] [%s] %s (already present)", pid, host_label, os.path.basename(dest))
+                                try:
+                                    logging.getLogger('reddit_file').info(f"[{pid}] [{host_label}] Skipped already downloaded : {u} -> {dest} md5={md5_val}")
+                                except Exception:
+                                    pass
+                                stats["media_skipped"] += 1
+                            elif outcome == "reused":
+                                logging.getLogger(__name__).info("♻️ Reused [%s] [%s] %s (local copy)", pid, host_label, os.path.basename(dest))
+                                try:
+                                    logging.getLogger('reddit_file').info(f"[{pid}] [{host_label}] Reused local copy : {u} -> {dest} md5={md5_val}")
+                                except Exception:
+                                    pass
+                                # A local copy is not network traffic, so it does not
+                                # add to bytes_downloaded.
+                                stats["media_downloaded"] += 1
+                                downloads_since_save += 1
+                                if downloads_since_save >= save_interval:
+                                    if idx:
+                                        try:
+                                            idx.checkpoint()
+                                        except Exception:
+                                            pass
+                                    downloads_since_save = 0
+                            elif outcome == "failed":
+                                logging.getLogger(__name__).warning("❌ Failed [%s] [%s] %s", pid, host_label, os.path.basename(dest))
+                                try:
+                                    logging.getLogger('reddit_file').warning(f"[{pid}] [{host_label}] Failed to download : {u} -> {dest}")
+                                except Exception:
+                                    pass
+                                stats["media_failed"] += 1
+                            else:
+                                if getattr(args, 'debug', False):
+                                    logging.getLogger(__name__).info("✅ Downloaded [%s] [%s] %s (md5=%s)", pid, host_label, os.path.basename(dest), md5_val)
+                                else:
+                                    logging.getLogger(__name__).info("✅ Downloaded [%s] [%s] %s", pid, host_label, os.path.basename(dest))
+                                try:
+                                    logging.getLogger('reddit_file').info(f"[{pid}] [{host_label}] Downloaded from {u} -> {dest} md5={md5_val}")
+                                except Exception:
+                                    pass
+                                stats["media_downloaded"] += 1
+                                try:
+                                    stats["bytes_downloaded"] += os.path.getsize(dest)
+                                except Exception:
+                                    pass
+                                downloads_since_save += 1
+                                if downloads_since_save >= save_interval:
+                                    if idx:
+                                        try:
+                                            idx.checkpoint()
+                                        except Exception:
+                                            pass
+                                    downloads_since_save = 0
+
+                    # Metadata goes into the same post folder, and only for posts
+                    # that actually contain content (media or a .failed marker).
+                    for pid, (urls, pdata, _ctx, looks) in post_folders_map.items():
+                        if not looks:
+                            continue
+                        folder = get_post_folder(source_dir, pid, True)
+                        try:
+                            if os.path.isdir(folder) and os.listdir(folder):
+                                save_post_metadata(folder, pdata)
+                        except Exception:
+                            pass
+
+            # remember media URLs for the run summary
+            for pid, (urls, _d, _c, _l) in post_folders_map.items():
+                all_media.update(urls)
+        elif post_urls_map:
             # Flatten tasks (prefix each url with its target folder and post_id) and download in parallel
             tasks = []
             for post_id, (urls, meta_path, ctx_label) in post_urls_map.items():
@@ -2363,6 +2788,9 @@ def main(argv=None):
             pass
     except Exception:
         pass
+    # snapshot the failed-URL count before closing the index (the summary below
+    # still needs it)
+    failed_count = idx.get_failed_urls_count() if idx else 0
     # checkpoint and close sqlite-backed md5 index if present
     try:
         if idx:
@@ -2397,7 +2825,6 @@ def main(argv=None):
         return f"{size:.1f} {units[idx]}"
 
     bytes_h = _human_bytes(stats.get('bytes_downloaded', 0))
-    failed_count = idx.get_failed_urls_count() if idx else 0
     # Calculate actual media downloaded: attempted - skipped - failed
     actual_downloaded = stats['media_attempted'] - stats.get('media_skipped', 0) - stats['media_failed']
     summary = (
