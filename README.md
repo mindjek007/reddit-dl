@@ -454,8 +454,8 @@ Notes for `--post-folders`:
 - Galleries keep all their images in the submission folder (`POST_ID.jpg`, `POST_ID_1.jpg`, ...).
 - Videos keep their `.mp4` in the submission folder.
 - Duplicate media URLs inside one submission are downloaded once, and identical content within a submission is kept as a single file.
-- The same image/video posted in several submissions is stored once per submission folder: the first copy is downloaded, later ones are copied locally instead of being downloaded again.
-- The SQLite index records the post ID, media URL, MD5, local path and download status, so re-runs skip media already present in the correct folder and retry failed downloads.
+- The same image/video posted in several submissions is stored only once, under the first (original) submission that had it. Later submissions get their `metadata.json` but no duplicate media copy.
+- The SQLite index records the post ID, media URL, MD5, local path and download status (`ok`, `shared` or `failed`), so re-runs skip media already stored, reuse the original copy instead of downloading again when the URL/hash is known, and retry failed downloads.
 - Failed downloads leave a `.failed` marker in the submission folder (and are retried on the next run or via `--retry-failed`); no empty directories are left behind.
 
 ## How MD5 Deduplication Works

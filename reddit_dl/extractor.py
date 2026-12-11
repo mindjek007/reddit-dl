@@ -21,7 +21,6 @@ from reddit_dl.md5_index import Md5Index
 import threading
 import time
 import hashlib
-import shutil
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
@@ -658,20 +657,9 @@ def planned_media_path(url: str, folder: str, post_id: str) -> str:
     return os.path.join(folder, _sanitize_filename(str(post_id)) + ext)
 
 
-def _unique_media_path(folder: str, filename: str) -> str:
-    """Return a path inside ``folder`` that does not exist yet."""
-    dest = os.path.join(folder, filename)
-    if not os.path.exists(dest):
-        return dest
-    base, ext = os.path.splitext(dest)
-    i = 1
-    while os.path.exists(f"{base}_{i}{ext}"):
-        i += 1
-    return f"{base}_{i}{ext}"
-
-
 def _reserve_media_path(folder: str, filename: str, reserved: Set[str]) -> str:
-    """Like ``_unique_media_path`` but also avoids names reserved in this run."""
+    """Return a path inside ``folder`` that avoids existing files and names
+    already reserved by other downloads in this run."""
     def taken(path: str) -> bool:
         return os.path.exists(path) or os.path.abspath(path) in reserved
 
@@ -705,71 +693,56 @@ def process_post_media(url: str, post_folder: str, post_id: str,
                        target_path: Optional[str] = None,
                        force: bool = False,
                        dedupe_lock: Optional[threading.Lock] = None) -> Tuple[str, str]:
-    """Download one media URL into its per-post folder, reusing local copies.
+    """Download one media URL for a submission.
 
-    Returns ``(destination_path, outcome)`` where outcome is one of
-    ``downloaded``, ``reused``, ``skipped`` or ``failed``.
+    Returns ``(referenced_path, outcome)`` where outcome is one of
+    ``downloaded``, ``skipped``, ``shared`` or ``failed``.
 
     Deduplication rules:
-    - a media URL already stored for this post (with a file on disk) is skipped;
-    - a URL already downloaded for another post is copied locally instead of
-      downloaded again;
-    - identical content inside the same post is reduced to one file;
-    - identical content in *another* post never removes this post's copy.
+    - a media URL already stored for this post is skipped (no download);
+    - identical content is stored once, under the first ("original") post that
+      had it; later posts get a ``shared`` mapping and no duplicate file;
+    - identical content inside the same post is reduced to one file.
     """
     norm_u = normalize_media_url(url)
 
-    def _reuse_local_copy(source_path: str, dest_path: Optional[str] = None) -> str:
-        """Copy a local media file into this post folder and record the mapping."""
-        os.makedirs(post_folder, exist_ok=True)
-        dest = dest_path or _unique_media_path(
-            post_folder,
-            os.path.basename(planned_media_path(url, post_folder, post_id)),
-        )
-        if os.path.exists(dest):
-            dest = _unique_media_path(os.path.dirname(dest), os.path.basename(dest))
-        shutil.copy2(source_path, dest)
-        md5 = compute_md5(dest)
+    def _share_with(path: str, md5: Optional[str]) -> Tuple[str, str]:
+        """Point this post at an existing copy instead of storing a duplicate."""
         if idx:
-            idx.record_media(post_id, norm_u, md5, os.path.abspath(dest), "ok")
-            idx.remove_failed_url(norm_u)
-            if md5:
-                idx.add_md5(md5)
-        return dest
+            try:
+                idx.record_media(post_id, norm_u, md5, path, "shared")
+                if md5:
+                    idx.add_md5(md5)
+                idx.remove_failed_url(norm_u)
+            except Exception:
+                pass
+        return path, "shared"
 
     if idx and not force:
-        # 1. already present in the correct post folder
+        # 1. already known for this post
         try:
             row = idx.get_media(post_id, norm_u)
         except Exception:
             row = None
-        if row and row.get("status") == "ok" and row.get("path") and os.path.isfile(row["path"]):
-            return row["path"], "skipped"
+        if row and row.get("status") in ("ok", "shared") and row.get("path") and os.path.isfile(row["path"]):
+            return row["path"], ("skipped" if row.get("status") == "ok" else "shared")
 
-        # 1b. we know this URL's content hash but its copy is gone -> reuse any
-        #     local file with the same MD5 (e.g. another post folder).
+        # 1b. content hash known but the stored copy moved/was deleted
         if row and row.get("md5"):
             try:
                 by_md5 = idx.find_media_by_md5(row["md5"])
             except Exception:
                 by_md5 = None
             if by_md5 and by_md5.get("path") and os.path.isfile(by_md5["path"]):
-                try:
-                    return _reuse_local_copy(by_md5["path"], target_path), "reused"
-                except Exception:
-                    pass
+                return _share_with(by_md5["path"], by_md5.get("md5") or row["md5"])
 
-        # 2. reuse a local copy of the same URL downloaded for another post
+        # 2. same URL already downloaded for another post -> share, no copy
         try:
             existing = idx.find_media_by_url(norm_u)
         except Exception:
             existing = None
         if existing and existing.get("path") and os.path.isfile(existing["path"]):
-            try:
-                return _reuse_local_copy(existing["path"], target_path), "reused"
-            except Exception:
-                # fall back to a normal download if the copy fails
-                pass
+            return _share_with(existing["path"], existing.get("md5"))
 
     # 3. download (download_url creates the folder only when writing content)
     if target_path:
@@ -787,7 +760,7 @@ def process_post_media(url: str, post_folder: str, post_id: str,
 
     md5 = compute_md5(dest)
     if md5 and idx:
-        # Serialize the content check + record per submission so two identical
+        # Serialize the content check + record per submission so identical
         # gallery items downloaded in parallel cannot both be kept.
         with (dedupe_lock or contextlib.nullcontext()):
             # 4. identical content already in THIS post -> keep a single copy
@@ -807,7 +780,20 @@ def process_post_media(url: str, post_folder: str, post_id: str,
                     pass
                 return same_post["path"], "skipped"
 
-            # 5. keep this post's own copy even when the MD5 exists in another post
+            # 5. identical content already stored for ANOTHER post -> keep only
+            #    the original copy; drop the duplicate we just downloaded.
+            try:
+                other_post = idx.find_media_by_md5(md5, exclude_path=dest)
+            except Exception:
+                other_post = None
+            if other_post and other_post.get("path") and other_post.get("post_id") != post_id:
+                try:
+                    os.remove(dest)
+                except Exception:
+                    pass
+                return _share_with(other_post["path"], md5)
+
+            # 6. genuinely new content -> store it under this post
             try:
                 idx.record_media(post_id, norm_u, md5, os.path.abspath(dest), "ok")
                 idx.add_md5(md5)
@@ -816,6 +802,52 @@ def process_post_media(url: str, post_folder: str, post_id: str,
                 pass
 
     return dest, "downloaded"
+
+
+def _enforce_single_copy(idx: Optional["Md5Index"], ordered_post_ids) -> None:
+    """Collapse identical content to a single physical copy.
+
+    Safety net for parallel downloads: if the same bytes ended up in more than
+    one post folder during this run, keep the copy recorded first (the
+    "original" post) and turn the other post mappings into shared references.
+    """
+    if not idx:
+        return
+    md5s = set()
+    for pid in ordered_post_ids:
+        try:
+            for row in idx.get_media_for_post(pid):
+                if row.get("md5"):
+                    md5s.add(row["md5"])
+        except Exception:
+            continue
+    for md5 in md5s:
+        try:
+            rows = idx.get_media_for_md5(md5)
+        except Exception:
+            continue
+        existing = [r for r in rows if r.get("path") and os.path.isfile(r["path"])]
+        if len({os.path.abspath(r["path"]) for r in existing}) < 2:
+            continue
+        # The original is the copy recorded first in the index.
+        keeper = min(existing, key=lambda r: (r.get("updated_at") or 0, r.get("post_id") or ""))
+        keep_path = keeper["path"]
+        keep_abs = os.path.abspath(keep_path)
+        for r in existing:
+            if os.path.abspath(r["path"]) == keep_abs:
+                continue
+            try:
+                os.remove(r["path"])
+            except Exception:
+                pass
+            try:
+                idx.record_media(r["post_id"], r["url"], md5, keep_path, "shared")
+            except Exception:
+                pass
+        try:
+            idx.record_media(keeper["post_id"], keeper["url"], md5, keep_path, "ok")
+        except Exception:
+            pass
 
 
 def _media_host_label(url: str, context_label: Optional[str] = None) -> str:
@@ -2322,6 +2354,7 @@ def main(argv=None):
                                 dedupe_lock=_post_lock(pid),
                             )
 
+                    content_posts: Set[str] = set()
                     with ThreadPoolExecutor(max_workers=max(1, concurrency)) as ex:
                         futures = {ex.submit(worker_post_folders, item): item for item in tasks}
                         for fut in as_completed(futures):
@@ -2345,6 +2378,7 @@ def main(argv=None):
                                     except Exception:
                                         pass
 
+                            content_posts.add(pid)
                             host_label = _media_host_label(u, ctx)
                             md5_val = None
                             try:
@@ -2360,23 +2394,15 @@ def main(argv=None):
                                 except Exception:
                                     pass
                                 stats["media_skipped"] += 1
-                            elif outcome == "reused":
-                                logging.getLogger(__name__).info("♻️ Reused [%s] [%s] %s (local copy)", pid, host_label, os.path.basename(dest))
+                            elif outcome == "shared":
+                                # Identical content is stored once, in the original
+                                # post folder; this post gets metadata only.
+                                logging.getLogger(__name__).info("📎 Shared [%s] [%s] %s (kept in original post)", pid, host_label, os.path.basename(dest))
                                 try:
-                                    logging.getLogger('reddit_file').info(f"[{pid}] [{host_label}] Reused local copy : {u} -> {dest} md5={md5_val}")
+                                    logging.getLogger('reddit_file').info(f"[{pid}] [{host_label}] Duplicate content, kept original copy : {u} -> {dest} md5={md5_val}")
                                 except Exception:
                                     pass
-                                # A local copy is not network traffic, so it does not
-                                # add to bytes_downloaded.
-                                stats["media_downloaded"] += 1
-                                downloads_since_save += 1
-                                if downloads_since_save >= save_interval:
-                                    if idx:
-                                        try:
-                                            idx.checkpoint()
-                                        except Exception:
-                                            pass
-                                    downloads_since_save = 0
+                                stats["media_skipped"] += 1
                             elif outcome == "failed":
                                 logging.getLogger(__name__).warning("❌ Failed [%s] [%s] %s", pid, host_label, os.path.basename(dest))
                                 try:
@@ -2407,15 +2433,21 @@ def main(argv=None):
                                             pass
                                     downloads_since_save = 0
 
-                    # Metadata goes into the same post folder, and only for posts
-                    # that actually contain content (media or a .failed marker).
+                    # Collapse any identical content that raced in parallel to a
+                    # single physical copy (the first/original post keeps it).
+                    try:
+                        _enforce_single_copy(idx, list(post_folders_map.keys()))
+                    except Exception:
+                        pass
+
+                    # Metadata goes into the same post folder. Posts whose media is
+                    # shared from an original post still get their metadata.json.
                     for pid, (urls, pdata, _ctx, looks) in post_folders_map.items():
-                        if not looks:
+                        if not looks or pid not in content_posts:
                             continue
                         folder = get_post_folder(source_dir, pid, True)
                         try:
-                            if os.path.isdir(folder) and os.listdir(folder):
-                                save_post_metadata(folder, pdata)
+                            save_post_metadata(folder, pdata)
                         except Exception:
                             pass
 

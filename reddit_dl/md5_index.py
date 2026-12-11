@@ -5,9 +5,10 @@ Two layers are tracked:
 - ``md5_hashes`` / ``failed_urls``: the original global tables used by the
   default (flat) output mode.
 - ``media``: a per-post media mapping used by ``--post-folders``. It records
-  which URL belongs to which Reddit post, the content MD5, where the per-post
-  copy lives, and whether the last download attempt succeeded. The same content
-  may be stored once per post (each post folder keeps its own copy).
+  which URL belongs to which Reddit post, the content MD5, where the copy lives,
+  and whether the last download attempt succeeded. Identical content is stored
+  once under the original post; other posts reference that copy (status
+  ``shared``) and keep no duplicate file.
 """
 from __future__ import annotations
 
@@ -213,13 +214,54 @@ class Md5Index:
             pass
         return None
 
+    def get_media_for_post(self, post_id: str) -> list:
+        """Return every media row recorded for one submission."""
+        try:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT post_id, url, md5, path, status, updated_at FROM media "
+                    "WHERE post_id = ?",
+                    (str(post_id),),
+                ).fetchall()
+        except Exception:
+            return []
+        return [
+            {
+                "post_id": r[0], "url": r[1], "md5": r[2],
+                "path": r[3], "status": r[4], "updated_at": r[5],
+            }
+            for r in rows
+        ]
+
+    def get_media_for_md5(self, md5: str) -> list:
+        """Return every media row sharing a content hash (all posts)."""
+        if not md5:
+            return []
+        try:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT post_id, url, md5, path, status, updated_at FROM media "
+                    "WHERE md5 = ?",
+                    (md5,),
+                ).fetchall()
+        except Exception:
+            return []
+        return [
+            {
+                "post_id": r[0], "url": r[1], "md5": r[2],
+                "path": r[3], "status": r[4], "updated_at": r[5],
+            }
+            for r in rows
+        ]
+
     def find_media_by_url(self, url: str) -> Optional[dict]:
         """Return an existing successful local copy of ``url`` from any post."""
         try:
             with self._lock:
                 rows = self._conn.execute(
                     "SELECT post_id, url, md5, path, status FROM media "
-                    "WHERE url = ? AND status = 'ok' AND md5 IS NOT NULL AND path IS NOT NULL "
+                    "WHERE url = ? AND status IN ('ok', 'shared') "
+                    "AND md5 IS NOT NULL AND path IS NOT NULL "
                     "ORDER BY updated_at DESC",
                     (url,),
                 ).fetchall()
@@ -250,15 +292,15 @@ class Md5Index:
                 if post_id is None:
                     rows = self._conn.execute(
                         "SELECT post_id, url, md5, path, status FROM media "
-                        "WHERE md5 = ? AND status = 'ok' AND path IS NOT NULL "
+                        "WHERE md5 = ? AND status IN ('ok', 'shared') AND path IS NOT NULL "
                         "ORDER BY updated_at DESC",
                         (md5,),
                     ).fetchall()
                 else:
                     rows = self._conn.execute(
                         "SELECT post_id, url, md5, path, status FROM media "
-                        "WHERE md5 = ? AND post_id = ? AND status = 'ok' AND path IS NOT NULL "
-                        "ORDER BY updated_at DESC",
+                        "WHERE md5 = ? AND post_id = ? AND status IN ('ok', 'shared') "
+                        "AND path IS NOT NULL ORDER BY updated_at DESC",
                         (md5, str(post_id)),
                     ).fetchall()
         except Exception:
