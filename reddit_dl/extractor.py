@@ -804,6 +804,21 @@ def process_post_media(url: str, post_folder: str, post_id: str,
     return dest, "downloaded"
 
 
+def _remove_metadata_only_folder(folder: str) -> None:
+    """Delete a post folder that holds nothing but its metadata.json."""
+    try:
+        if not os.path.isdir(folder):
+            return
+        names = set(os.listdir(folder))
+        if names == {"metadata.json"}:
+            os.remove(os.path.join(folder, "metadata.json"))
+            os.rmdir(folder)
+        elif not names:
+            os.rmdir(folder)
+    except Exception:
+        pass
+
+
 def _enforce_single_copy(idx: Optional["Md5Index"], ordered_post_ids) -> None:
     """Collapse identical content to a single physical copy.
 
@@ -2354,7 +2369,6 @@ def main(argv=None):
                                 dedupe_lock=_post_lock(pid),
                             )
 
-                    content_posts: Set[str] = set()
                     with ThreadPoolExecutor(max_workers=max(1, concurrency)) as ex:
                         futures = {ex.submit(worker_post_folders, item): item for item in tasks}
                         for fut in as_completed(futures):
@@ -2378,7 +2392,6 @@ def main(argv=None):
                                     except Exception:
                                         pass
 
-                            content_posts.add(pid)
                             host_label = _media_host_label(u, ctx)
                             md5_val = None
                             try:
@@ -2440,16 +2453,26 @@ def main(argv=None):
                     except Exception:
                         pass
 
-                    # Metadata goes into the same post folder. Posts whose media is
-                    # shared from an original post still get their metadata.json.
+                    # Metadata is written only for posts that hold media (or a
+                    # .failed marker). Duplicate-only posts keep no folder at all.
                     for pid, (urls, pdata, _ctx, looks) in post_folders_map.items():
-                        if not looks or pid not in content_posts:
-                            continue
                         folder = get_post_folder(source_dir, pid, True)
                         try:
-                            save_post_metadata(folder, pdata)
+                            has_local = False
+                            if os.path.isdir(folder):
+                                has_local = any(
+                                    name != "metadata.json" and os.path.isfile(os.path.join(folder, name))
+                                    for name in os.listdir(folder)
+                                )
                         except Exception:
-                            pass
+                            has_local = False
+                        if has_local:
+                            if looks:
+                                save_post_metadata(folder, pdata)
+                        else:
+                            # Prune folders left without media (duplicate posts,
+                            # or leftovers from earlier runs).
+                            _remove_metadata_only_folder(folder)
 
             # remember media URLs for the run summary
             for pid, (urls, _d, _c, _l) in post_folders_map.items():
