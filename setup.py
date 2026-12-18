@@ -5,7 +5,7 @@ setup(
     version="0.1",
     description="A minimal gallery-dl fork focused on Reddit extraction",
     packages=find_packages(),
-    install_requires=["requests>=2.0"],
+    install_requires=["requests>=2.0", "beautifulsoup4>=4.9"],
     entry_points={
         "console_scripts": [
             "reddit-dl=reddit_dl.extractor:main",
