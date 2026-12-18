@@ -233,6 +233,18 @@ class Md5Index:
             for r in rows
         ]
 
+    def post_has_shared(self, post_id: str) -> bool:
+        """True when any of this post's media was stored under another post."""
+        try:
+            with self._lock:
+                row = self._conn.execute(
+                    "SELECT 1 FROM media WHERE post_id = ? AND status = 'shared' LIMIT 1",
+                    (str(post_id),),
+                ).fetchone()
+                return row is not None
+        except Exception:
+            return False
+
     def get_media_for_md5(self, md5: str) -> list:
         """Return every media row sharing a content hash (all posts)."""
         if not md5:

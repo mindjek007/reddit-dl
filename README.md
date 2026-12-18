@@ -260,13 +260,14 @@ Supported URL formats:
 | `--save-json` | Save per-post metadata JSON files (disabled by default for faster downloads) |
 | `--post-folders` | Create a separate folder for every submission (named by its Reddit post ID) inside the user/subreddit folder; the submission's media and metadata JSON are saved inside it |
 | `--save-meta-only` | Only save per-post metadata JSON files; do not download media files |
+| `--save-shared-metadata` | Also write metadata for duplicate posts whose media live under another post, into `<outdir>/_shared/<POST_ID>.json` |
 | `--comments` | Fetch comments in addition to submissions (disabled by default). Without this flag only submissions are fetched (uses /submitted/ URLs) |
 
 #### User Profile Options
 
 | Option | Description |
 |--------|-------------|
-| `--save-bio` | Fetch user profile bio(s) and save one compact JSON per user into `<outdir>/user_bio/<username>.json` (for --user, or authors harvested from --subreddit) |
+| `--save-bio` | Fetch user profile bio(s) and save one compact JSON per user into `<outdir>/user_bio/<username>.json` (for --user, authors harvested from --subreddit, or every `u_*` user already in the output directory) |
 | `--bio-only` | Save the bios and stop there, without crawling or downloading any media (implies `--save-bio`) |
 | `--only-verified` | When specified with --user or --subreddit, only process users/posts whose profile has `verified: true` |
 
@@ -377,6 +378,10 @@ reddit-dl --config config.json \
 # Every author who posted in a subreddit
 reddit-dl --config config.json \
   --subreddit SomeSub --max-posts 100 --save-bio --bio-only
+
+# Every user already downloaded into the output directory
+# (discovers <outdir>/u_<username>/ folders, no --user needed)
+reddit-dl --config config.json --save-bio --bio-only
 ```
 
 Each user gets `<outdir>/user_bio/<username>.json`:
@@ -403,6 +408,8 @@ Notes:
 
 - `--bio-only` stops after the bios are written ([extractor.py](reddit_dl/extractor.py)); without it,
   `--save-bio` continues into the normal crawl and downloads the users' media as well.
+- With no `--user` or `--subreddit`, `--save-bio` discovers every `u_<username>` folder already
+  present in the output directory, so an existing download tree can be enriched in one command.
 - Bios come from `data.subreddit.public_description` (falling back to `description`) on
   `oauth.reddit.com/user/<name>/about`, so OAuth credentials are required. HTML entities are
   decoded, so `&amp;` is saved as `&`.
@@ -511,6 +518,7 @@ Notes for `--post-folders`:
 - Videos keep their `.mp4` in the submission folder.
 - Duplicate media URLs inside one submission are downloaded once, and identical content within a submission is kept as a single file.
 - The same image/video posted in several submissions is stored only once, under the first (original) submission that had it. Later submissions are skipped entirely and get no folder, so no media-less post folders are left behind.
+- With `--save-shared-metadata`, those duplicate submissions still get their metadata written to `_shared/<POST_ID>.json` (no media folder), so a downstream importer can see every subreddit where the same file was posted.
 - The SQLite index records the post ID, media URL, MD5, local path and download status (`ok`, `shared` or `failed`), so re-runs skip media already stored, reuse the original copy instead of downloading again when the URL/hash is known, and retry failed downloads. Leftover metadata-only folders from earlier versions are pruned on the next run.
 - A failed download is recorded in the index only: no `.failed` marker and no submission folder are left behind, and the URL is not attempted again on later runs (`--force` or `--retry-failed` opts out). `--retry-failed` recovers from the index into the submission's folder.
 

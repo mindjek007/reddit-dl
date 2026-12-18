@@ -1331,6 +1331,7 @@ def main(argv=None):
     p.add_argument("--save-json", dest="save_json", action="store_true", help="Save per-post metadata JSON files (disabled by default for faster downloads)")
     p.add_argument("--post-folders", dest="post_folders", action="store_true", help="Create a separate folder for each submission (named by its Reddit post ID) inside the source folder; the submission's media and metadata JSON are saved in that folder (disabled by default)")
     p.add_argument("--save-meta-only", dest="save_meta_only", action="store_true", help="Only save per-post metadata JSON files; do not download media files.")
+    p.add_argument("--save-shared-metadata", dest="save_shared_metadata", action="store_true", help="Also save metadata JSON for duplicate posts whose media was stored under another post (into <outdir>/_shared/<post_id>.json)")
     p.add_argument("--comments", dest="comments", action="store_true", help="Fetch comments in addition to submissions (default: off). Use to fetch comment threads; without this flag only submissions are fetched.")
     p.add_argument("--save-bio", dest="save_bio", action="store_true", help="Fetch user profile bio(s) and save one compact JSON per user into <outdir>/user_bio (for --user, or authors harvested from --subreddit)")
     p.add_argument("--bio-only", dest="bio_only", action="store_true", help="Save the profile bios and stop there: no media is crawled or downloaded (implies --save-bio)")
@@ -1629,8 +1630,34 @@ def main(argv=None):
                         pass
                     sys.exit(2)
             else:
-                logging.getLogger(__name__).error(json.dumps({"error": "--save-bio requires --user <username> or --subreddit <name>"}))
-                sys.exit(2)
+                # No explicit source: enrich the users already downloaded into
+                # <outdir>/u_<name>. This makes `--bio-only` work on an existing
+                # tree without listing every username on the command line.
+                try:
+                    discovered = sorted({
+                        name[2:] for name in os.listdir(outdir)
+                        if name.startswith("u_") and len(name) > 2
+                        and os.path.isdir(os.path.join(outdir, name))
+                    })
+                except Exception:
+                    discovered = []
+                if discovered:
+                    users = discovered
+                    try:
+                        logging.getLogger(__name__).info(
+                            "Discovered %d users in %s for --save-bio", len(users), outdir)
+                    except Exception:
+                        pass
+                    try:
+                        _early_console_log("INFO", "Discovered %d users in %s for --save-bio", len(users), outdir)
+                    except Exception:
+                        pass
+                else:
+                    logging.getLogger(__name__).error(json.dumps({
+                        "error": "--save-bio requires --user <username>, --subreddit <name>, "
+                                 "or existing u_<username> folders in the output directory"
+                    }))
+                    sys.exit(2)
         # Save compact profile JSON into single folder: <outdir>/user_bio/<username>.json
         bio_dir = os.path.join(outdir, "user_bio")
         os.makedirs(bio_dir, exist_ok=True)
@@ -2592,6 +2619,18 @@ def main(argv=None):
                             if looks:
                                 save_post_metadata(folder, pdata)
                         else:
+                            # Optionally keep the metadata of duplicate posts:
+                            # their media live in the original post folder, so
+                            # the post folder itself stays empty and is pruned.
+                            if (getattr(args, "save_shared_metadata", False)
+                                    and looks and idx is not None):
+                                try:
+                                    if idx.post_has_shared(pid):
+                                        shared_dir = os.path.join(outdir, "_shared")
+                                        os.makedirs(shared_dir, exist_ok=True)
+                                        save_post_metadata(shared_dir, pdata, f"{pid}.json")
+                                except Exception:
+                                    pass
                             # Prune folders left without media (duplicate posts,
                             # failed downloads, or leftovers from earlier runs).
                             _prune_post_folder(folder)
