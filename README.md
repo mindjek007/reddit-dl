@@ -269,7 +269,14 @@ Supported URL formats:
 |--------|-------------|
 | `--save-bio` | Fetch user profile bio(s) and save one compact JSON per user into `<outdir>/user_bio/<username>.json` (for --user, authors harvested from --subreddit, or every `u_*` user already in the output directory) |
 | `--bio-only` | Save the bios and stop there, without crawling or downloading any media (implies `--save-bio`) |
-| `--only-verified` | When specified with --user or --subreddit, only process users/posts whose profile has `verified: true` |
+| `--only-verified` | With `--subreddit`, keep only posts whose author has a verified user flair in that subreddit. With `--user`, only process users whose profile has `verified: true` |
+
+On a subreddit scan, `--only-verified` uses **the subreddit's own verified user
+flair** on the post author (for example `Verified Female`, `[V]ERIFIED`,
+`AGW Verified!`, `IGW3 Resident Couple :Verify:`). Negative flairs such as
+`Unverified` and `Not Verified` are rejected, and the post's own link flair is
+ignored. Reddit's profile `verified` field (email verification) is only used
+for `--user` scans.
 
 ## Examples
 

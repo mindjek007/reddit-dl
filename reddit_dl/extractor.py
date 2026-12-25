@@ -11,6 +11,7 @@
 from __future__ import annotations
 import argparse
 import contextlib
+import html
 import json
 import logging
 import os
@@ -1305,6 +1306,46 @@ def download_url(url: str, outdir: str, token: Optional[str] = None, user_agent:
             continue
     return dest
 
+def _author_flair_text(post: dict) -> str:
+    """The author's user flair in the subreddit, as plain text."""
+    data = post.get("data") if isinstance(post, dict) else None
+    if not isinstance(data, dict):
+        return ""
+    parts = []
+    text = data.get("author_flair_text")
+    if isinstance(text, str) and text.strip():
+        parts.append(text)
+    rich = data.get("author_flair_richtext")
+    if isinstance(rich, list):
+        for part in rich:
+            if isinstance(part, dict):
+                chunk = part.get("t")
+                if isinstance(chunk, str) and chunk.strip():
+                    parts.append(chunk)
+    return " ".join(parts)
+
+
+def _is_verified_by_subreddit(post: dict) -> bool:
+    """True when the author carries a verified user flair in this subreddit.
+
+    Mods give verified members a user flair such as "Verified Female",
+    "[V]ERIFIED", "AGW Verified!" or "IGW3 Resident Couple :Verify:".
+    Reject negative flairs first ("Unverified", "Not Verified", ...).
+    The post's own flair is ignored: it says what the post is, not who the
+    author is.
+    """
+    text = html.unescape(_author_flair_text(post)).lower()
+    compact = re.sub(r"[^a-z0-9]+", "", text)
+    if not compact:
+        return False
+    if any(neg in compact for neg in (
+        "unverified", "notverified", "nonverified", "neverified",
+        "unverif", "notverif", "nonverif", "noverified",
+    )):
+        return False
+    return "verified" in compact or "verify" in compact
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(
         prog="reddit-dl",
@@ -1335,7 +1376,7 @@ def main(argv=None):
     p.add_argument("--comments", dest="comments", action="store_true", help="Fetch comments in addition to submissions (default: off). Use to fetch comment threads; without this flag only submissions are fetched.")
     p.add_argument("--save-bio", dest="save_bio", action="store_true", help="Fetch user profile bio(s) and save one compact JSON per user into <outdir>/user_bio (for --user, or authors harvested from --subreddit)")
     p.add_argument("--bio-only", dest="bio_only", action="store_true", help="Save the profile bios and stop there: no media is crawled or downloaded (implies --save-bio)")
-    p.add_argument("--only-verified", dest="only_verified", action="store_true", help="When specified with --user, only process users whose profile has `verified: true`")
+    p.add_argument("--only-verified", dest="only_verified", action="store_true", help="With --subreddit, keep only posts whose author has a verified user flair in that subreddit; with --user, only process users whose profile has `verified: true`")
     p.add_argument("--output", "-o", dest="output_dir", help="Output directory for downloads (overrides config file setting)")
     # populate module-level args so other functions can reference parsed flags
     global args
@@ -2236,112 +2277,17 @@ def main(argv=None):
         logger.info("Saving metadata and media to %s", source_dir)
         stats["posts_processed"] += len(posts)
 
-        # If --only-verified and we're processing a subreddit, filter posts to only those
-        # whose authors are verified according to the profile helper.
+        # On a subreddit, --only-verified means the subreddit's own user flair:
+        # the author has a "Verified ..." flair granted by its moderators there.
+        # Reddit's profile `verified` field only means email verification, so it
+        # is used for --user runs, not for subreddit scans.
         if getattr(args, "only_verified", False) and source_name.startswith("r_"):
-            # collect unique authors from posts
-            authors = []
-            for child in posts:
-                try:
-                    a = child.get("data", {}).get("author")
-                    if a and a not in authors:
-                        authors.append(a)
-                except Exception:
-                    continue
-
-            author_verified = {}
-            # Prepare disk-backed cache of previously-verified authors to reduce API hits
-            try:
-                cache_file = os.path.join(outdir, "verified_authors.txt")
-                os.makedirs(os.path.dirname(cache_file) or outdir, exist_ok=True)
-                existing_verified = set()
-                if os.path.exists(cache_file):
-                    try:
-                        with open(cache_file, "r", encoding="utf-8") as fh:
-                            for ln in fh:
-                                ln = ln.strip()
-                                if ln:
-                                    existing_verified.add(ln)
-                    except Exception:
-                        existing_verified = set()
-                else:
-                    existing_verified = set()
-            except Exception:
-                cache_file = None
-                existing_verified = set()
-            # `fetch_user_profile` is imported at module level and required for verification.
-            new_verified_to_append = []
-            # load verified cache for authors (reuse verified_cache_path)
-            existing_verified = set()
-            try:
-                if os.path.exists(verified_cache_path):
-                    with open(verified_cache_path, "r", encoding="utf-8") as fh:
-                        for ln in fh:
-                            ln = ln.strip()
-                            if ln:
-                                existing_verified.add(ln)
-            except Exception:
-                existing_verified = set()
-
-            for a in authors:
-                if not a:
-                    continue
-                # consult disk cache first
-                if a in existing_verified:
-                    author_verified[a] = True
-                    continue
-                try:
-                    # Use a no-op early log function to avoid duplicate console output when combined with --save-bio
-                    verified, _ = _check_user_verified(
-                        a, outdir, token, user_agent, checked_users, 
-                        lambda level, fmt, *args: None,  # No console output for subreddit verification
-                        lambda msg, *args: logging.getLogger(__name__).debug(msg, *args)
-                    )
-                    author_verified[a] = bool(verified)
-                    if author_verified[a]:
-                        new_verified_to_append.append(a)
-                except Exception:
-                    author_verified[a] = False
-
-            # Persist any newly-discovered verified authors to cache file (append)
-            if cache_file and new_verified_to_append:
-                try:
-                    # also update the global verified_authors cache file so future runs can use it
-                    with open(cache_file, "a", encoding="utf-8") as fh:
-                        for v in new_verified_to_append:
-                            try:
-                                fh.write(v + "\n")
-                            except Exception:
-                                pass
-                except Exception:
-                    pass
-            try:
-                # ensure the outdir-level verified_authors.txt also includes newly verified
-                if new_verified_to_append:
-                    with open(verified_cache_path, "a", encoding="utf-8") as fh2:
-                        for v in new_verified_to_append:
-                            try:
-                                fh2.write(v + "\n")
-                            except Exception:
-                                pass
-            except Exception:
-                pass
-
-            # Now filter posts in-place
-            filtered_posts = []
-            for child in posts:
-                try:
-                    a = child.get("data", {}).get("author")
-                    if a and author_verified.get(a):
-                        filtered_posts.append(child)
-                    else:
-                        # skip non-verified author post
-                        continue
-                except Exception:
-                    continue
-            posts = filtered_posts
-            logger.info("After --only-verified filter: %d posts remain for %s", len(posts), url)
-
+            before = len(posts)
+            posts = [child for child in posts if _is_verified_by_subreddit(child)]
+            logger.info(
+                "After --only-verified (subreddit flair) filter: %d of %d posts remain for %s",
+                len(posts), before, url,
+            )
         # For each post, optionally save post JSON and download its media into the source root
         # (metadata and media files will be placed directly under `source_dir`, or under a
         # per-post subfolder when --post-folders is enabled).
